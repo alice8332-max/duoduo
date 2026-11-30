@@ -304,7 +304,7 @@ const LEGACY_KEY='ddData_v1_legacy_20261120';
 const LEGACY_BANNER_KEY='ddLegacyBannerDismissed_v1';
 const CORRUPT_KEY='ddData_v1_corrupted_backup';
 const SYNC_KEY='ddSyncMeta_v1';
-const BUILD='v0.9.0-20261121';
+const BUILD='v0.9.1-20261130';
 const PLATFORM_KEY='invPlatformData_v1';
 const PLATFORM_URL='https://alice8332-max.github.io/ftest/';
 const SUPABASE_URL='https://gqjbtbxtkiptjeryqawd.supabase.co';
@@ -399,6 +399,15 @@ function normalizeV2(raw){
   s.imports=Array.isArray(s.imports)?s.imports.filter(i=>i&&Array.isArray(i.holdings)).map(i=>({id:String(i.id||uid()),importedAt:String(i.importedAt||nowISO()),source:String(i.source||'invPlatformData_v1'),mode:String(i.mode||'manual'),holdings:i.holdings.map(h=>({code:String(h.code||''),name:String(h.name||h.code||''),shares:num(h.shares),avgCost:num(h.avgCost),currentPrice:num(h.currentPrice),floating:num(h.floating),lastUpdate:String(h.lastUpdate||'').slice(0,10),order:num(h.order)||0})).filter(h=>h.code)})).sort((a,b)=>String(a.importedAt).localeCompare(String(b.importedAt))):[];
   s.snapshots=Array.isArray(s.snapshots)?s.snapshots.filter(x=>x&&x.date).map(x=>({...x,id:String(x.id||uid()),date:String(x.date),periodMonth:String(x.periodMonth||String(x.date).slice(0,7)),type:(x.type==='opening'||x.opening)?'opening':'reconcile',floatingTotal:num(x.floatingTotal)||0,externalNet:num(x.externalNet)||0,floatingChange:num(x.floatingChange)||0,externalCategories:x.externalCategories&&typeof x.externalCategories==='object'?{income:num(x.externalCategories.income),expense:num(x.externalCategories.expense),other:num(x.externalCategories.other)}:{income:0,expense:0,other:0},ledgerV:num(x.ledgerV)||0,items:Array.isArray(x.items)?x.items.map(it=>({...it,floating:num(it&&it.floating)||0})):[]})).sort((a,b)=>String(a.date).localeCompare(String(b.date))):[];
   s.flows=Array.isArray(s.flows)?s.flows.filter(f=>f&&f.date).map(f=>({id:String(f.id||uid()),date:String(f.date),type:['external_in','external_out','transfer'].includes(f.type)?f.type:'external_in',category:FLOW_CATEGORIES.some(c=>c.id===f.category)?f.category:inferFlowCategory({type:['external_in','external_out','transfer'].includes(f.type)?f.type:'external_in'}),amount:num(f.amount),fromKey:f.fromKey||f.fromAccountId||null,toKey:f.toKey||f.toAccountId||null,note:String(f.note||''),createdAt:String(f.createdAt||nowISO()),snapshotId:f.snapshotId||null})):[];
+  const seenFlowIds=new Set();
+  s.flows=s.flows.filter(f=>{if(seenFlowIds.has(String(f.id)))return false;seenFlowIds.add(String(f.id));return true;});
+  if(s.reconcileDraft&&Array.isArray(s.reconcileDraft.flows)){
+    const draftSavedIds=new Set(s.flows.map(f=>String(f.id)));const draftSeen=new Set();
+    s.reconcileDraft.flows=s.reconcileDraft.flows.filter(f=>{
+      if(!f||f.snapshotId||draftSavedIds.has(String(f.id))||draftSeen.has(String(f.id)))return false;
+      draftSeen.add(String(f.id));return true;
+    });
+  }
   return s;
 }
 function saveLegacyBackup(data,source){
@@ -779,17 +788,29 @@ function consumptionTrend(months=6){
 function periodFlowList(d){
   const from=d?d.fromDate:null;
   const to=d?d.date:today();
-  const saved=state.flows.filter(f=>{
-    if(from&&String(f.date)<=String(from))return false;
-    if(String(f.date)>String(to))return false;
-    return true;
-  }).map(f=>({...f,_draft:false}));
-  const draftFlows=(d&&Array.isArray(d.flows)?d.flows:[]).filter(f=>{
-    if(from&&String(f.date)<=String(from))return false;
-    if(String(f.date)>String(to))return false;
-    return true;
+  const seen=new Set();const out=[];
+  const add=(f,isDraft)=>{
+    if(!f)return;
+    const date=String(f.date||'');
+    if(!date||(from&&date<=String(from))||date>String(to))return;
+    const id=String(f.id||'');
+    if(!id||seen.has(id))return;
+    seen.add(id);
+    out.push({...f,id,_draft:!!isDraft});
+  };
+  (state.flows||[]).forEach(f=>add(f,false));
+  (d&&Array.isArray(d.flows)?d.flows:[]).forEach(f=>add(f,true));
+  return out.sort((a,b)=>String(a.date).localeCompare(String(b.date))||String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+function unsavedFlows(flows){
+  const savedIds=new Set((state.flows||[]).map(f=>String(f.id)));
+  const seen=new Set();
+  return (Array.isArray(flows)?flows:[]).filter(f=>{
+    if(!f||f.snapshotId)return false;
+    const id=String(f.id||'');
+    if(!id||savedIds.has(id)||seen.has(id))return false;
+    seen.add(id);return true;
   }).map(f=>({...f,_draft:true}));
-  return [...saved,...draftFlows].sort((a,b)=>String(a.date).localeCompare(String(b.date))||String(a.createdAt).localeCompare(String(b.createdAt)));
 }
 function netFlowForKey(d,key){
   if(!d||!d.fromDate)return 0;
@@ -865,17 +886,16 @@ function startReconcile(render,opts){
   if(opts.fromDraft&&state.reconcileDraft){
     draft=JSON.parse(JSON.stringify(state.reconcileDraft));
     draft.prevSnap=prevSnap;
-  }else if(opts.editSnap){
+    draft.flows=unsavedFlows(draft.flows);
+  }else if(opts.editSnap&&state.snapshots.find(x=>x.id===opts.editSnap)){
     const s=state.snapshots.find(x=>x.id===opts.editSnap);
-    if(s){
-      draft={date:s.date,periodMonth:snapMonth(s),fromDate:s.fromDate||null,prevSnap,
-        flows:state.flows.filter(f=>f.snapshotId===s.id).map(f=>({...f,_draft:false})),
-        items:JSON.parse(JSON.stringify(s.items||[])),notes:s.notes||'',editingSnapId:s.id};
-    }
+    draft={date:s.date,periodMonth:snapMonth(s),fromDate:s.fromDate||null,prevSnap,
+      flows:[],
+      items:JSON.parse(JSON.stringify(s.items||[])),notes:s.notes||'',editingSnapId:s.id};
   }else if(!opts.fresh&&monthSnapshot(pm)){
     const s=monthSnapshot(pm);
     draft={date:s.date,periodMonth:pm,fromDate:s.fromDate||null,prevSnap,
-      flows:state.flows.filter(f=>f.snapshotId===s.id).map(f=>({...f,_draft:false})),
+      flows:[],
       items:JSON.parse(JSON.stringify(s.items||[])),notes:s.notes||'',editingSnapId:s.id};
   }else{
     draft={date,periodMonth:pm,fromDate:prevSnap?prevSnap.date:null,prevSnap,flows:[],items:[],notes:'',editingSnapId:null};
@@ -1124,20 +1144,52 @@ function addDraftFlow(kind){
   if(!acct)return toast('请选择账户','err');
   if(amt<=0)return toast('请输入大于 0 的金额','err');
   if(!FLOW_CATEGORIES.some(c=>c.id===cat))return toast('请选择类别','err');
-  draft.flows.push({id:uid(),date,type,category:cat,amount:amt,fromKey:type==='external_out'?acct:null,toKey:type==='external_in'?acct:null,note,createdAt:nowISO()});
+  draft.flows.push({id:uid(),date,type,category:cat,amount:amt,fromKey:type==='external_out'?acct:null,toKey:type==='external_in'?acct:null,note,createdAt:nowISO(),_draft:true});
   rebuildDraftItems(true);renderReconcile();
+}
+function removeFlowEverywhere(id){
+  const sid=String(id);
+  const keptState=(state.flows||[]).filter(f=>String(f.id)!==sid);
+  const stateChanged=keptState.length!==(state.flows||[]).length;
+  state.flows=keptState;
+  let draftChanged=false;
+  if(draft){
+    const keptDraft=(draft.flows||[]).filter(f=>String(f.id)!==sid);
+    draftChanged=keptDraft.length!==(draft.flows||[]).length;
+    draft.flows=keptDraft;
+  }
+  return {stateChanged,draftChanged};
 }
 function deleteDraftFlow(id,isDraft){
   if(!draft)return;
-  if(isDraft){draft.flows=draft.flows.filter(f=>f.id!==id);}
-  else{state.flows=state.flows.filter(f=>f.id!==id);saveState({backup:true,label:'flow_delete'});}
+  const changed=removeFlowEverywhere(id);
+  if(!changed.stateChanged&&!changed.draftChanged)return;
+  if(changed.stateChanged)saveState({backup:true,label:isDraft?'flow_delete_draft':'flow_delete'});
   rebuildDraftItems(true);renderReconcile();
 }
 function saveDraftToCloud(){
   if(!draft)return toast('没有可保存的盘点草稿','err');
-  state.reconcileDraft=JSON.parse(JSON.stringify({date:draft.date,periodMonth:draft.periodMonth,fromDate:draft.fromDate,flows:draft.flows,items:draft.items,notes:draft.notes,editingSnapId:draft.editingSnapId||null}));
+  state.reconcileDraft=JSON.parse(JSON.stringify({date:draft.date,periodMonth:draft.periodMonth,fromDate:draft.fromDate,flows:unsavedFlows(draft.flows),items:draft.items,notes:draft.notes,editingSnapId:draft.editingSnapId||null}));
   saveState({backup:true,label:'draft_save'});
   toast('草稿已存到云端，可随时回来继续','ok');
+}
+function reconcileFlowsForSave(d,snapId){
+  const activeSnapIds=new Set([d&&d.editingSnapId,snapId].filter(Boolean).map(String));
+  const keepIds=new Set(periodFlowList(d).map(f=>String(f.id)));
+  state.flows=(state.flows||[]).filter(f=>{
+    if(!activeSnapIds.has(String(f.snapshotId||'')))return true;
+    if(!keepIds.has(String(f.id)))return false;
+    f.snapshotId=snapId;
+    return true;
+  });
+  const stateIds=new Set(state.flows.map(f=>String(f.id)));
+  const committed=(d&&Array.isArray(d.flows)?d.flows:[]).filter(f=>{
+    if(!f||f.snapshotId||stateIds.has(String(f.id))||!keepIds.has(String(f.id)))return false;
+    stateIds.add(String(f.id));
+    return true;
+  }).map(f=>{const c={...f,snapshotId:snapId};delete c._draft;return c;});
+  state.flows.push(...committed);
+  return committed;
 }
 function saveReconcile(){
   if(!draft)return;
@@ -1155,14 +1207,12 @@ function saveReconcile(){
   const snap={id:snapId,date,periodMonth:pm,type:'reconcile',createdAt:nowISO(),totalAssets:t.totalAssets,floatingTotal:t.floatingTotal,externalNet:t.externalNet,externalCategories:t.externalCategories,floatingChange:t.floatingChange,consumption:t.consumption,ledgerV:1,fromDate:draft.fromDate,notes:draft.notes||'',items};
   items.forEach(it=>{if(it.isEtf)return;const leaf=allLeaves().find(l=>l.id===it.accountId);if(leaf)leaf.amount=it.actual;});
   if(existing){
-    state.flows=state.flows.filter(f=>f.snapshotId!==snapId);
     const idx=state.snapshots.findIndex(s=>s.id===snapId);
     if(idx>=0)state.snapshots[idx]=snap;else state.snapshots.push(snap);
   }else{
     state.snapshots.push(snap);
   }
-  const committed=draft.flows.map(f=>({...f,snapshotId:snapId}));
-  state.flows.push(...committed);
+  reconcileFlowsForSave(draft,snapId);
   state.snapshots.sort((a,b)=>String(a.date).localeCompare(String(b.date)));
   state.settings.lastReconcileDate=date;
   state.reconcileDraft=null;
@@ -1614,13 +1664,18 @@ function runSelfTest(){
   ok('账户间转账不计入期间净流入',()=>{const saved=state.flows;state.flows=[{id:'1',date:'2026-01-01',type:'transfer',fromKey:'a:x',toKey:'a:y',amount:500}];const d={fromDate:'2025-12-31',date:'2026-12-31',flows:[]};const outside=externalNetForDraft(d),inside=netFlowForKey(d,'a:x'),insideTo=netFlowForKey(d,'a:y');state.flows=saved;return Math.abs(outside)<1e-9&&Math.abs(inside)<1e-9&&Math.abs(insideTo)<1e-9;});
   ok('快照按日期取最近基线',()=>{const saved=state.snapshots;state.snapshots=[{date:'2026-01-01',type:'opening'},{date:'2026-03-01',type:'reconcile'},{date:'2026-02-01',type:'reconcile'}];const b=snapshotBefore('2026-02-15');state.snapshots=saved;return b&&b.date==='2026-02-01';});
   ok('外部资金净额按账户计算',()=>{const saved=state.flows;state.flows=[{id:'1',date:'2026-01-01',type:'external_in',toKey:'a:x',amount:100},{id:'2',date:'2026-01-02',type:'external_out',fromKey:'a:x',amount:30}];const d={fromDate:'2025-12-31',date:'2026-12-31',flows:[]};const v=netFlowForKey(d,'a:x');state.flows=saved;return Math.abs(v-70)<1e-9;});
+  ok('同 id 已保存与草稿流水只计一次',()=>{const saved=state.flows;const f={id:'dup',date:'2026-11-10',type:'external_in',category:'income',toKey:'a:x',amount:38000,createdAt:'2026-11-10T00:00:00Z',snapshotId:'snap'};state.flows=[{...f}];const d={fromDate:'2026-10-31',date:'2026-11-30',flows:[{...f,snapshotId:null}]};const list=periodFlowList(d),c=externalCategoryTotals(d);state.flows=saved;return list.length===1&&Math.abs(c.income-38000)<1e-9;});
+  ok('删除流水会同时清理已保存与草稿残留',()=>{const savedFlows=state.flows,savedDraft=draft;state.flows=[{id:'x',date:'2026-11-10',type:'external_in',category:'income',toKey:'a:x',amount:10}];draft={fromDate:'2026-10-31',date:'2026-11-30',flows:[{id:'x',date:'2026-11-10',type:'external_in',category:'income',toKey:'a:x',amount:10}]};const changed=removeFlowEverywhere('x');const pass=changed.stateChanged&&changed.draftChanged&&state.flows.length===0&&draft.flows.length===0;state.flows=savedFlows;draft=savedDraft;return pass;});
+  ok('保存盘点保留已保存流水并只追加新流水',()=>{const savedFlows=state.flows,savedDraft=draft;const old={id:'old',date:'2026-11-05',type:'external_in',category:'income',toKey:'a:x',amount:100,snapshotId:'snap'};const fresh={id:'new',date:'2026-11-10',type:'external_out',category:'expense',fromKey:'a:x',amount:20,createdAt:'2026-11-10T00:00:00Z'};state.flows=[{...old}];draft={fromDate:'2026-10-31',date:'2026-11-30',editingSnapId:'snap',flows:[{...fresh}]};const committed=reconcileFlowsForSave(draft,'snap');const pass=committed.length===1&&state.flows.length===2&&new Set(state.flows.map(f=>f.id)).size===2&&state.flows.every(f=>f.snapshotId==='snap');state.flows=savedFlows;draft=savedDraft;return pass;});
+  ok('保存盘点清理目标快照越界流水',()=>{const savedFlows=state.flows,savedDraft=draft;state.flows=[{id:'old',date:'2026-10-15',type:'external_in',category:'income',toKey:'a:x',amount:100,snapshotId:'snap'}];draft={fromDate:'2026-10-31',date:'2026-11-30',editingSnapId:'snap',flows:[]};reconcileFlowsForSave(draft,'snap');const pass=state.flows.length===0;state.flows=savedFlows;draft=savedDraft;return pass;});
+  ok('状态规范化按 id 清理重复流水',()=>{const s=normalizeV2({version:2,accounts:[],flows:[{id:'a',date:'2026-01-01',amount:1},{id:'a',date:'2026-01-01',amount:1}],reconcileDraft:{flows:[{id:'b',date:'2026-01-02',amount:2,snapshotId:'snap'}]}});return s.flows.length===1&&s.reconcileDraft.flows.length===0;});
   ok('ETF 市值按份额×现价',()=>Math.abs(holdingMV({shares:100,currentPrice:1.5})-150)<1e-9);
   ok('ETF 浮盈不被旧草稿覆盖',()=>{const savedDraft=draft,savedState=state;state={...state,imports:[{id:'t',importedAt:nowISO(),source:'invPlatformData_v1',mode:'test',holdings:[{code:'510300',name:'测试ETF',shares:1000,avgCost:3.8,currentPrice:4.2,floating:400,lastUpdate:today(),order:0}]}],accounts:[],settings:state.settings,version:2};draft={date:today(),fromDate:null,prevSnap:null,flows:[],notes:'',items:[]};const fresh=buildReconItems(null,draft);const etf=fresh.find(x=>x.isEtf);draft.items=fresh.map(x=>({...x,floating:0}));rebuildDraftItems(true);const after=draft.items.find(x=>x.isEtf);draft=savedDraft;state=savedState;return !!etf&&Math.abs(etf.floating-400)<1e-9&&!!after&&Math.abs(after.floating-400)<1e-9;});
   ok('竖式等式自洽：期初+贡献=期末',()=>{const prevTotal=100000,income=20000,expense=-30000,other=0,floatingChange=3000,consumption=5000;const totalAssets=prevTotal+income+expense+other+floatingChange-consumption;const contributions=[income,expense,other,floatingChange,-consumption].reduce((s,v)=>s+v,0);return Math.abs(prevTotal+contributions-totalAssets)<1e-9;});
   ok('空金额按 0 处理',()=>num('')===0&&num(null)===0&&num('0')===0);
   ok('按月基线取上一个有记录月',()=>{const saved=state;state={...state,snapshots:[{id:'o',date:'2026-10-31',periodMonth:'2026-10',type:'opening',totalAssets:100,items:[]},{id:'n',date:'2026-11-20',periodMonth:'2026-11',type:'reconcile',totalAssets:120,items:[]}]};const b=snapshotBeforeFor('2026-11-28','2026-11');state=saved;return !!b&&b.id==='o';});
   ok('资产配置优先取最近盘点快照',()=>withTempState({accounts:[{id:'g',kind:'group',order:1},{id:'a',parentId:'g',kind:'leaf',amount:1000}],imports:[],holdingSettings:{},allocationGroups:[],snapshots:[{id:'o',date:'2026-10-31',periodMonth:'2026-10',type:'opening',totalAssets:900,items:[]},{id:'r',date:'2026-11-20',periodMonth:'2026-11',type:'reconcile',totalAssets:123,items:[{key:'a:a',name:'A',parentId:'g',categoryId:null,actual:123}]}]},()=>allocationData().total===123));
-  ok('本月总资产净变化取本月与上月盘点',()=>withTempState({snapshots:[{id:'o',date:'2026-10-31',periodMonth:'2026-10',type:'opening',totalAssets:100,items:[]},{id:'p',date:'2026-10-31',periodMonth:'2026-10',type:'reconcile',totalAssets:120,items:[]},{id:'c',date:'2026-11-20',periodMonth:'2026-11',type:'reconcile',totalAssets:150,items:[]}]},()=>{const mk='2026-11';const cur=monthSnapshot(mk),prev=snapshotBeforeFor('2026-11-20',mk);return !!cur&&!!prev&&Math.abs(num(cur.totalAssets)-num(prev.totalAssets)-30)<1e-9;}));
+  ok('本月总资产净变化取本月与上月盘点',()=>withTempState({snapshots:[{id:'p',date:'2026-10-31',periodMonth:'2026-10',type:'reconcile',totalAssets:120,items:[]},{id:'c',date:'2026-11-20',periodMonth:'2026-11',type:'reconcile',totalAssets:150,items:[]}]},()=>{const mk='2026-11';const cur=monthSnapshot(mk),prev=snapshotBeforeFor('2026-11-20',mk);return !!cur&&!!prev&&Math.abs(num(cur.totalAssets)-num(prev.totalAssets)-30)<1e-9;}));
   ok('缺月平摊守恒',()=>{const mkOf=i=>Math.floor(i/12)+'-'+String((i%12)+1).padStart(2,'0');const b=monthIndex(mkOf(0)),p=monthIndex(mkOf(2));const span=p-b;const total=6000,per=total/span;let sum=0;for(let k=1;k<=span;k++)sum+=per;return Math.abs(sum-total)<1e-9;});
   ok('本机缓存可用',()=>{try{localStorage.setItem('__dd_test__','1');localStorage.removeItem('__dd_test__');return true;}catch(e){return false;}});
   ok('云端连接',()=>!!sb&&!!currentUser&&sessionReady);
